@@ -1,0 +1,13 @@
+# Environment & secrets
+.env
+.env.local
+
+# Dependencies
+node_modules/
+
+# Data pengguna (CV & Excel lamaran) — jangan ikut ke-push, ini data pribadi
+data/
+
+# Logs
+*.log
+npm-debug.log*

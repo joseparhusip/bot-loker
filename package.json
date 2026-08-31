@@ -1,0 +1,20 @@
+{
+  "name": "job-tracker-bot",
+  "version": "1.0.0",
+  "description": "Telegram bot pencatat lamaran kerja otomatis ke Excel",
+  "main": "bot.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "dependencies": {
+    "@google/genai": "^2.19.0",
+    "axios": "^1.7.2",
+    "dotenv": "^16.4.5",
+    "exceljs": "^4.4.0",
+    "node-cron": "^3.0.3",
+    "pdf-parse": "^2.4.5",
+    "telegraf": "^4.16.3",
+    "tesseract.js": "^7.0.0"
+  }
+}
