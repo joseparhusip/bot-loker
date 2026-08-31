@@ -673,3 +673,16 @@ console.log('Bot jalan! Mode Multi-user, Interactive UX, Full Editing & CV Parse
 
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
+
+// Dummy Web Server khusus untuk Render Web Services
+const express = require('express');
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.get('/', (req, res) => {
+  res.send('Bot jalan kok santai aja bos!');
+});
+
+app.listen(PORT, () => {
+  console.log(`Dummy server jalan di port ${PORT}`);
+});
