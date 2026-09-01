@@ -19,7 +19,7 @@ async function extractJobInfoFromImage(base64Image, apiKey) {
   const ai = new GoogleGenAI({ apiKey });
 
   const response = await ai.models.generateContent({
-    model: 'gemini-2.5-flash',
+    model: 'gemini-3.1-flash-lite',
     contents: [
       {
         role: 'user',
@@ -75,7 +75,7 @@ async function generateCoverLetter(posisi, perusahaan, cvText, apiKey) {
   prompt += `6. Akhiri dengan penutup baku seperti "Hormat saya," diikuti nama lengkap pelamar di baris berikutnya (ambil nama asli dari CV jika tersedia, atau tulis [Nama Kamu] jika CV tidak tersedia).`;
 
   const response = await ai.models.generateContent({
-    model: 'gemini-2.5-flash',
+    model: 'gemini-3.1-flash-lite',
     contents: [
       {
         role: 'user',
@@ -88,4 +88,96 @@ async function generateCoverLetter(posisi, perusahaan, cvText, apiKey) {
   return `${buildSalutation(perusahaan)}\n\n${isiSurat}`;
 }
 
-module.exports = { extractJobInfoFromImage, generateCoverLetter };
+// Daftar istilah teknis/asing umum yang perlu dimiringkan (aturan bahasa yang sama
+// kayak yang dipakai prompt Gemini), dipakai buat nyari skill dari teks CV secara kasar
+// tanpa AI.
+const KNOWN_SKILL_TERMS = [
+  'React', 'React Native', 'Vue', 'Angular', 'Node.js', 'Express', 'Next.js',
+  'Flutter', 'Kotlin', 'Swift', 'Django', 'Laravel', 'Spring Boot', 'Golang',
+  'Python', 'Java', 'JavaScript', 'TypeScript', 'PHP', 'Ruby', 'C++', 'C#',
+  'SQL', 'MySQL', 'PostgreSQL', 'MongoDB', 'Redis', 'Docker', 'Kubernetes',
+  'AWS', 'GCP', 'Azure', 'Git', 'CI/CD', 'REST API', 'GraphQL', 'Figma',
+  'Photoshop', 'Excel', 'Power BI', 'Tableau', 'Machine Learning', 'backend',
+  'frontend', 'fullstack', 'database', 'pipeline', 'dashboard', 'framework'
+];
+
+// Coba tebak nama pelamar dari teks CV secara kasar: biasanya nama ada di baris
+// pertama yang bukan header umum kayak "curriculum vitae", email, atau nomor telepon.
+function guessNameFromCvText(cvText) {
+  if (!cvText) return null;
+  const lines = cvText.split('\n').map((l) => l.trim()).filter(Boolean);
+  const skipPattern = /curriculum vitae|resume|@|http|www\.|^\+?\d[\d\s-]{6,}$/i;
+
+  for (const line of lines.slice(0, 8)) {
+    if (skipPattern.test(line)) continue;
+    const wordCount = line.split(/\s+/).length;
+    // Nama biasanya pendek (2-5 kata) dan gak diakhiri titik/koma kayak kalimat biasa.
+    if (wordCount >= 2 && wordCount <= 5 && line.length <= 60 && !/[.,:;]$/.test(line)) {
+      return line;
+    }
+  }
+  return null;
+}
+
+// Cari skill yang eksplisit disebut di teks CV, biar draf fallback masih nyambung
+// dikit ke pelamarnya (bukan template kosong generik banget).
+function guessSkillsFromCvText(cvText) {
+  if (!cvText) return [];
+  const found = [];
+  for (const term of KNOWN_SKILL_TERMS) {
+    const re = new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+    if (re.test(cvText)) found.push(term);
+    if (found.length >= 5) break;
+  }
+  return found;
+}
+
+function italicizeTerm(term) {
+  // Ikutin aturan bahasa yang sama: istilah asing/teknis diapit garis bawah tunggal.
+  // "Excel" sengaja dikecualikan karena udah dianggap baku.
+  if (term.toLowerCase() === 'excel') return term;
+  return `_${term}_`;
+}
+
+// Fallback lokal murni (tanpa panggil AI sama sekali) buat generate cover letter,
+// dipakai kalau Gemini lagi down/limit/dihentikan. Hasilnya template statis yang
+// disesuaikan seadanya pakai info dari CV (kalau ada), BUKAN pengganti kualitas
+// tulisan AI — makanya user selalu diingetin buat cek & edit manual sebelum kirim.
+function generateCoverLetterFallback(posisi, perusahaan, cvText) {
+  const namaPerusahaan = (perusahaan && perusahaan !== '-') ? perusahaan : 'perusahaan Bapak/Ibu';
+  const namaPelamar = guessNameFromCvText(cvText);
+  const skills = guessSkillsFromCvText(cvText);
+
+  let body = `Dengan hormat, saya bermaksud melamar posisi ${posisi} di ${namaPerusahaan}.\n\n`;
+
+  if (skills.length > 0) {
+    const skillsText = skills.map(italicizeTerm).join(', ');
+    body += `Saya memiliki pengalaman dan ketertarikan pada ${skillsText}, dan yakin hal tersebut dapat menjadi kontribusi yang baik untuk posisi ini. `;
+  }
+
+  body += `Saya sangat antusias untuk dapat bergabung dan berkontribusi di ${namaPerusahaan}, serta terbuka untuk mendiskusikan lebih lanjut mengenai kualifikasi saya melalui wawancara.\n\n`;
+  body += `Atas perhatian dan waktu yang diberikan, saya ucapkan terima kasih.\n\n`;
+  body += `Hormat saya,\n${namaPelamar || '[Nama Kamu]'}`;
+
+  return `${buildSalutation(perusahaan)}\n\n${body}`;
+}
+
+function isQuotaExceededError(err) {
+  const msg = String(err?.message || '');
+  return msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429') || msg.toLowerCase().includes('quota exceeded');
+}
+
+function extractRetryDelaySeconds(err) {
+  const msg = String(err?.message || '');
+  // Cocok buat format "retryDelay":"42s" maupun teks "Please retry in 42.96s"
+  const match = msg.match(/retry(?:Delay)?"?\s*(?:in\s*)?[:\s]*"?(\d+(?:\.\d+)?)s/i);
+  return match ? Math.ceil(parseFloat(match[1])) : null;
+}
+
+module.exports = {
+  extractJobInfoFromImage,
+  generateCoverLetter,
+  generateCoverLetterFallback,
+  isQuotaExceededError,
+  extractRetryDelaySeconds
+};

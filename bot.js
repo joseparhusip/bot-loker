@@ -4,6 +4,7 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const Tesseract = require('tesseract.js');
+const sharp = require('sharp');
 const { PDFParse } = require('pdf-parse');
 
 const excelHandler = require('./excelHandler');
@@ -26,6 +27,102 @@ function makeToken() {
   return Math.random().toString(36).slice(2, 9);
 }
 
+const KNOWN_PLATFORMS = ['Glints', 'LinkedIn', 'Jobstreet', 'Upwork', 'Indeed', 'Kalibrr'];
+
+function detectPlatformFromText(text) {
+  const lower = String(text || '').toLowerCase();
+  const found = KNOWN_PLATFORMS.find((p) => lower.includes(p.toLowerCase()));
+  if (found) return found;
+  // "Lamaran Cepat" adalah istilah quick-apply yang umum dipakai Jobstreet
+  if (lower.includes('lamaran cepat')) return 'Jobstreet';
+  return 'Edit Manual';
+}
+
+// Baris-baris "sampah" yang sering muncul di kartu lowongan (badge, tombol, label sistem)
+// dan HAMPIR TIDAK PERNAH jadi nama posisi/perusahaan asli, jadi aman difilter.
+const NOISE_PATTERNS = [
+  /glints/i, /taploker/i, /linkedin/i, /lamaran cepat/i, /^simpan$/i, /^lamar/i,
+  /message/i, /penuh waktu/i, /full time/i, /people you can reach/i, /about the job/i,
+  /responsibilities/i, /diposting/i, /pelamar/i, /kerja di lokasi/i, /minimal sarjana/i,
+  /pengalaman kurang/i, /^magang/i, /mengklik lamar/i, /respons dikelola/i,
+  /pengiklan anonim/i, /lowongan ini telah ditutup/i, /lihat lowongan lainnya/i,
+  /perusahaan tidak menampilkan gaji/i
+];
+
+const LOKASI_KEYWORDS = [
+  'jakarta', 'bandung', 'surabaya', 'medan', 'semarang', 'yogyakarta', 'denpasar',
+  'bali', 'bekasi', 'tangerang', 'depok', 'bogor', 'makassar', 'palembang', 'malang',
+  'sekitarnya'
+];
+
+// Nebak Posisi/Perusahaan/Lokasi dari urutan baris teks OCR. Ini heuristik berbasis
+// pola tata letak tiap platform, BUKAN pemahaman AI atas gambar — jadi hasilnya
+// selalu ditandai sebagai tebakan (kecuali info yang eksplisit kebaca, misal
+// "Pengiklan Anonim" yang emang teks asli, bukan tebakan).
+function guessJobFieldsFromOcrText(rawText, platform) {
+  const lines = String(rawText || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const isNoise = (l) => NOISE_PATTERNS.some((re) => re.test(l));
+  const isLokasi = (l) => LOKASI_KEYWORDS.some((k) => l.toLowerCase().includes(k));
+
+  const result = { posisi: null, perusahaan: null, lokasi: null, perusahaanCertain: false };
+
+  // "Pengiklan Anonim" itu info yang beneran kebaca, bukan tebakan
+  if (lines.some((l) => /pengiklan anonim/i.test(l))) {
+    result.perusahaan = 'Pengiklan Anonim';
+    result.perusahaanCertain = true;
+  }
+
+  const lokasiLine = lines.find((l) => isLokasi(l));
+  if (lokasiLine) result.lokasi = lokasiLine;
+
+  const meaningfulLines = lines.filter((l) => !isNoise(l) && !isLokasi(l) && l.length > 2);
+
+  if (platform === 'LinkedIn') {
+    // Pola LinkedIn: nama perusahaan (kecil) duluan, judul (besar) di baris berikutnya
+    if (meaningfulLines.length >= 2) {
+      if (!result.perusahaan) result.perusahaan = meaningfulLines[0];
+      result.posisi = meaningfulLines[1];
+    } else if (meaningfulLines.length === 1) {
+      result.posisi = meaningfulLines[0];
+    }
+  } else {
+    // Pola umum (Glints, Jobstreet, dll): judul posisi biasanya baris pertama.
+    // Perusahaan sengaja TIDAK ditebak di pola ini — resiko salah pilih baris
+    // (badge verifikasi, kategori, dll) lebih besar daripada manfaatnya.
+    if (meaningfulLines.length >= 1) result.posisi = meaningfulLines[0];
+  }
+
+  return result;
+}
+
+// Upscale gambar kecil, ubah ke grayscale, naikin kontras, dan sharpen —
+// screenshot yang dikirim ke bot Telegram biasanya udah dikompres kecil,
+// jadi teksnya buram dan Tesseract susah bacanya kalau dipakai mentah-mentah.
+async function preprocessImageForOcr(imageBuffer) {
+  try {
+    const metadata = await sharp(imageBuffer).metadata();
+    const targetWidth = metadata.width && metadata.width < 1600 ? 1600 : metadata.width;
+
+    return await sharp(imageBuffer)
+      .resize({ width: targetWidth })
+      .grayscale()
+      .normalize()
+      // Median blur ringan buat buang noise JPEG/kompresi Telegram sebelum
+      // sharpen, biar sharpen-nya gak ikut mempertajam noise-nya juga.
+      .median(1)
+      .sharpen({ sigma: 1.2 })
+      // Threshold jadi hitam-putih murni (binarization). Ini teknik standar
+      // buat naikin akurasi Tesseract di teks UI (kontras tinggi, font tipis),
+      // karena mesinnya makin gampang misahin teks dari background begitu
+      // gray-area di antaranya dihilangin.
+      .threshold(150)
+      .toBuffer();
+  } catch (err) {
+    console.error('Gagal preprocess gambar buat OCR, pakai gambar asli:', err.message);
+    return imageBuffer;
+  }
+}
+
 function storePendingData(data) {
   const token = makeToken();
   pendingActions.set(token, data);
@@ -39,6 +136,20 @@ if (!BOT_TOKEN) {
 }
 
 const bot = new Telegraf(BOT_TOKEN);
+
+// PENTING: tanpa ini, error yang gak ke-catch di dalam satu handler
+// (command/action/dll) bakal bikin SELURUH proses bot crash total
+// (defaultnya Telegraf cuma log terus rethrow errornya).
+// Dengan bot.catch() di sini, error cukup dicatat & dibalas ke user,
+// bot tetap jalan buat semua user lain.
+bot.catch((err, ctx) => {
+  console.error(`Error saat proses update (${ctx.updateType}):`, err.message);
+  try {
+    if (ctx.chat) {
+      ctx.reply('Waduh, ada error sistem pas proses ini. Coba ulangi lagi ya.').catch(() => {});
+    }
+  } catch (_) {}
+});
 
 bot.start((ctx) => {
   ctx.reply(
@@ -118,22 +229,36 @@ bot.on('photo', async (ctx) => {
       jobInfo = await geminiHandler.extractJobInfoFromImage(base64Image, GEMINI_API_KEY);
     } catch (geminiErr) {
       console.error('Gemini error/limit, fallback ke OCR lokal:', geminiErr.message);
+      const alasan = geminiHandler.isQuotaExceededError(geminiErr)
+        ? 'kuota harian AI (Gemini) habis'
+        : 'AI utama (Gemini) sedang tidak bisa diakses';
       await ctx.telegram.editMessageText(
         ctx.chat.id, 
         processingMsg.message_id, 
         null, 
-        '⚠️ AI utama (Gemini) sedang limit/tidak bisa diakses. Beralih ke OCR lokal (mode cadangan). Hasilnya kurang rapi, teks mentah akan disimpan di Catatan dan kamu WAJIB isi manual field Posisi/Perusahaan/Lokasi setelah data disimpan.'
+        `PERHATIAN: ${alasan}. Beralih ke OCR lokal (mode cadangan). Hasilnya kurang rapi, teks mentah akan disimpan di Catatan dan kamu WAJIB isi manual field Posisi/Perusahaan/Lokasi setelah data disimpan.`
       );
       
-      const { data: { text } } = await Tesseract.recognize(imageBuffer, 'eng+ind');
-      
+      const ocrBuffer = await preprocessImageForOcr(imageBuffer);
+      const { data: { text } } = await Tesseract.recognize(ocrBuffer, 'eng+ind', {
+        // PSM 6 = anggap gambar sebagai satu blok teks yang seragam. Lebih cocok
+        // buat screenshot kartu loker (banyak baris judul/label berdempetan) daripada
+        // PSM default (3) yang kadang salah nebak segmentasi kolom/blok di UI padat.
+        tessedit_pageseg_mode: '6'
+      });
+      const trimmedText = text.trim();
+      const detectedPlatform = detectPlatformFromText(trimmedText);
+      const guess = guessJobFieldsFromOcrText(trimmedText, detectedPlatform);
+
+      const tagIfGuess = (value) => value || 'Edit Manual';
+
       jobInfo = {
-        platform: 'Edit Manual',
-        posisi: 'Edit Manual',
-        perusahaan: 'Edit Manual',
-        lokasi: 'Edit Manual',
+        platform: detectedPlatform,
+        posisi: tagIfGuess(guess.posisi),
+        perusahaan: tagIfGuess(guess.perusahaan),
+        lokasi: tagIfGuess(guess.lokasi),
         link: '-',
-        catatan: text.substring(0, 150).replace(/\n/g, ' ') + '...',
+        catatan: trimmedText.replace(/\n/g, ' ').substring(0, 400) + (trimmedText.length > 400 ? '...' : ''),
         isOcrFallback: true
       };
     }
@@ -164,21 +289,19 @@ bot.on('photo', async (ctx) => {
     const token = storePendingData({ type: 'save_job', jobInfo, userId: ctx.from.id });
 
     const confirmText = jobInfo.isOcrFallback
-      ? `⚠️ MODE CADANGAN (OCR lokal) — AI utama sedang limit, jadi data di bawah ini BELUM otomatis, masih placeholder "Edit Manual":\n\n` +
+      ? `MODE CADANGAN (OCR lokal) — AI utama sedang limit, jadi data di bawah ini hasil TEBAKAN dari OCR lokal (belum tentu benar), WAJIB dicek ulang:\n\n` +
         `Posisi: ${jobInfo.posisi}\n` +
         `Perusahaan: ${jobInfo.perusahaan}\n` +
         `Lokasi: ${jobInfo.lokasi}\n` +
         `Platform: ${jobInfo.platform}\n` +
-        `Link: ${jobInfo.link}\n` +
-        `Catatan OCR (teks mentah hasil scan): ${jobInfo.catatan || '-'}\n\n` +
+        `Link: ${jobInfo.link}\n\n` +
         `Kalau disimpan, setelahnya kamu WAJIB langsung /update buat isi Posisi, Perusahaan & Lokasi yang bener. Nanti bot bakal ingetin lagi begitu data ini kesimpan.`
       : `Apakah data ini sudah benar?\n\n` +
         `Posisi: ${jobInfo.posisi}\n` +
         `Perusahaan: ${jobInfo.perusahaan}\n` +
         `Lokasi: ${jobInfo.lokasi}\n` +
         `Platform: ${jobInfo.platform}\n` +
-        `Link: ${jobInfo.link}\n` +
-        `Catatan OCR: ${jobInfo.catatan || '-'}\n\n` +
+        `Link: ${jobInfo.link}\n\n` +
         `Gunakan tombol /update nanti untuk merapikan data ini.`;
 
     await ctx.reply(confirmText, {
@@ -227,7 +350,7 @@ bot.action(/^saveyes_(.+)$/, async (ctx) => {
         [{ text: 'Nanti aja', callback_data: `cancel_${colToken}` }]
       ];
       await ctx.reply(
-        `⚠️ Data No. ${no} ini masih placeholder "Edit Manual" (hasil mode cadangan OCR). Yuk langsung rapikan sekarang — pilih kolom yang mau diisi:`,
+        `Data No. ${no} ini hasil mode cadangan OCR (ada yang cuma tebakan, ada yang mungkin masih "Edit Manual"). Yuk langsung cek & rapikan sekarang — pilih kolom yang mau diisi:`,
         { reply_markup: { inline_keyboard: keyboard } }
       );
     }
@@ -446,8 +569,21 @@ bot.action(/^delconf_(.+)$/, async (ctx) => {
 bot.action(/^cancel_(.+)$/, async (ctx) => {
   const token = ctx.match[1];
   pendingActions.delete(token);
-  await ctx.answerCbQuery();
-  await ctx.editMessageText('Aksi dibatalkan.');
+
+  // Kalau tombol yang dipencet udah lama banget (basi), Telegram bisa nolak
+  // dengan "query is too old". Ini bukan error fatal — cukup diabaikan,
+  // gak perlu sampe bikin proses bot crash.
+  try {
+    await ctx.answerCbQuery();
+  } catch (e) {
+    console.error('answerCbQuery gagal (kemungkinan query basi):', e.message);
+  }
+
+  try {
+    await ctx.editMessageText('Aksi dibatalkan.');
+  } catch (e) {
+    console.error('editMessageText gagal (kemungkinan pesan/query basi):', e.message);
+  }
 });
 
 bot.command('cv', async (ctx) => {
@@ -529,8 +665,21 @@ bot.command('coverletter', async (ctx) => {
       await ctx.reply(`Sedang merangkai pesan intro untuk posisi ${posisi} di ${perusahaan}...\n(Tips: Kirim file PDF CV kamu ke chat ini supaya pesan yang dibuat lebih personal!)`);
     }
     
-    const draft = await geminiHandler.generateCoverLetter(posisi, perusahaan, cvText, GEMINI_API_KEY);
-    const pesanLengkap = `Ini draf pesan perkenalannya. Tinggal cek dan kirim!\n\n${draft}`;
+    let draft;
+    let isFallback = false;
+
+    try {
+      draft = await geminiHandler.generateCoverLetter(posisi, perusahaan, cvText, GEMINI_API_KEY);
+    } catch (geminiErr) {
+      console.error('Gemini gagal bikin cover letter, fallback ke template lokal:', geminiErr.message);
+      draft = geminiHandler.generateCoverLetterFallback(posisi, perusahaan, cvText);
+      isFallback = true;
+    }
+
+    const prefix = isFallback
+      ? `AI (Gemini) lagi gak bisa diakses, jadi ini draf dari template cadangan (bukan hasil AI) — tolong dibaca ulang & disesuaikan dulu ya sebelum dikirim:\n\n`
+      : `Ini draf pesan perkenalannya. Tinggal cek dan kirim!\n\n`;
+    const pesanLengkap = `${prefix}${draft}`;
 
     try {
       await ctx.reply(pesanLengkap, { parse_mode: 'Markdown' });
